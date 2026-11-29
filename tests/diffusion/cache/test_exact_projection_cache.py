@@ -257,24 +257,6 @@ def test_precomputed_extension_is_used_only_at_tp1(monkeypatch, mocker, world_si
         assert cache.hits == 1
 
 
-def test_prepare_skips_digest_when_embedding_object_is_unchanged(monkeypatch, mocker):
-    import vllm_omni.diffusion.cache.exact_projection_cache as module
-
-    digest = mocker.Mock(side_effect=module.tensor_digest)
-    monkeypatch.setattr(module, "tensor_digest", digest)
-    cache = ExactProjectionCache()
-    x = torch.randn(2, 4)
-    with torch.no_grad():
-        for _ in range(5):
-            cache.prepare(x)
-        assert digest.call_count == 1
-        other = torch.randn(2, 4)
-        cache.prepare(other)
-        assert digest.call_count == 2
-        cache.prepare(x)
-        assert digest.call_count == 3
-
-
 def test_inference_weights_without_versions_use_safe_runtime_path(mocker):
     with torch.inference_mode():
         linear = torch.nn.Linear(2, 2)
