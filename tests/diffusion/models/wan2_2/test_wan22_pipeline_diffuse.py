@@ -1443,10 +1443,14 @@ def test_cross_attn_precomputed_context_kv_matches_inline_projection() -> None:
 
 
 @torch.no_grad()
-def test_context_kv_cache_projects_once_and_tracks_weight_changes(_tp1) -> None:
+def test_context_kv_cache_projects_once_and_tracks_weight_changes(_tp1, monkeypatch, mocker) -> None:
+    import vllm_omni.diffusion.cache.exact_projection_cache as cache_module
+
     torch.manual_seed(0)
     model = _make_kv_cache_model()
     raw_text = torch.randn(1, 7, 16)
+    digest = mocker.Mock(side_effect=cache_module.tensor_digest)
+    monkeypatch.setattr(cache_module, "tensor_digest", digest)
 
     def run():
         model.context_kv_cache.prepare(raw_text)
@@ -1456,6 +1460,7 @@ def test_context_kv_cache_projects_once_and_tracks_weight_changes(_tp1) -> None:
     context, block_kv = run()
     first_calls = _CountingLinear.calls  # text embedder + to_k/to_v per block
     assert first_calls == 1 + 2 * len(model.blocks)
+    assert digest.call_count == 1  # one prepare per request, not per denoise step
     for _ in range(3):  # later denoising steps
         _CountingLinear.calls = 0
         again_context, again_kv = run()
@@ -1464,6 +1469,7 @@ def test_context_kv_cache_projects_once_and_tracks_weight_changes(_tp1) -> None:
         for index, (key, value) in block_kv.items():
             torch.testing.assert_close(again_kv[index][0], key)
             torch.testing.assert_close(again_kv[index][1], value)
+    assert digest.call_count == 1
 
     # A text-embedder weight change invalidates every block's K/V, not only the context.
     model.condition_embedder.text_embedder.weight.add_(1.0)
