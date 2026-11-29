@@ -44,7 +44,11 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
-from vllm_omni.diffusion.forward_context import build_local_sp_padding_mask, get_forward_context
+from vllm_omni.diffusion.forward_context import (
+    build_local_sp_padding_mask,
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
@@ -1143,6 +1147,7 @@ class WanTransformer3DModel(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         return_dict: bool = True,
         attention_kwargs: dict[str, Any] | None = None,
+        prepared_context: tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]] | None = None,
     ) -> torch.Tensor | Transformer2DModelOutput | IntermediateTensors:
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
         p_t, p_h, p_w = self.config.patch_size
@@ -1180,10 +1185,8 @@ class WanTransformer3DModel(nn.Module):
 
         # Compute conditioning on all PP stages.
         # Each stage needs temb/timestep_proj for scale-shift modulation in its local blocks.
-        raw_text = encoder_hidden_states
-        use_kv_cache = self._use_context_kv_cache(encoder_hidden_states_image)
-        if use_kv_cache:
-            self.context_kv_cache.prepare(raw_text)
+        # prepared_context comes from prepare_context_kv(), built once per request by the pipeline.
+        use_kv_cache = prepared_context is not None and self._use_context_kv_cache(encoder_hidden_states_image)
         temb, timestep_proj, encoder_hidden_states, encoder_hidden_states_image = self.condition_embedder(
             timestep,
             encoder_hidden_states,
@@ -1201,7 +1204,7 @@ class WanTransformer3DModel(nn.Module):
 
         block_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         if use_kv_cache:
-            encoder_hidden_states, block_kv = self._cached_context_and_kv(raw_text)
+            encoder_hidden_states, block_kv = prepared_context
 
         hidden_states_mask = None
         ctx = get_forward_context()
@@ -1278,6 +1281,15 @@ class WanTransformer3DModel(nn.Module):
 
         return Transformer2DModelOutput(sample=output)
 
+    def prepare_context_kv(
+        self, encoder_hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]] | None:
+        """Embedded text context and per-block K/V for one request; None when the cache is off or gated."""
+        if not self._use_context_kv_cache(None):
+            return None
+        self.context_kv_cache.prepare(encoder_hidden_states)
+        return self._cached_context_and_kv(encoder_hidden_states)
+
     def _use_context_kv_cache(self, encoder_hidden_states_image: torch.Tensor | None) -> bool:
         if self.context_kv_cache is None or encoder_hidden_states_image is not None or torch.is_grad_enabled():
             return False
@@ -1288,7 +1300,9 @@ class WanTransformer3DModel(nn.Module):
         probes = (*self.condition_embedder.text_embedder.modules(), attn.to_k, attn.to_v)
         if any(hasattr(m, "lora_a_stacked") for m in probes):
             return False
-        # K/V run outside the blocks, so block weights must stay resident.
+        # K/V run outside the blocks, so block weights must stay resident; unknown config means off.
+        if not is_forward_context_available():
+            return False
         od_config = get_forward_context().omni_diffusion_config
         return not any(
             getattr(od_config, flag, False)

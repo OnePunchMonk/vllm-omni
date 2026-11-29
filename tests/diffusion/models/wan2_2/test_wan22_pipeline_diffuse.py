@@ -1486,6 +1486,7 @@ def test_context_kv_cache_gating(monkeypatch, image, offload, expected) -> None:
 
     od_config = SimpleNamespace(**({offload: True} if offload else {}))
     monkeypatch.setattr(module, "get_forward_context", lambda: SimpleNamespace(omni_diffusion_config=od_config))
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
     model = _make_kv_cache_model()
     image_embeds = torch.zeros(1, 4, 16) if image else None
     with torch.no_grad():
@@ -1496,7 +1497,50 @@ def test_context_kv_cache_is_off_with_lora(monkeypatch) -> None:
     import vllm_omni.diffusion.models.wan2_2.wan2_2_transformer as module
 
     monkeypatch.setattr(module, "get_forward_context", lambda: SimpleNamespace(omni_diffusion_config=SimpleNamespace()))
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
     model = _make_kv_cache_model()
     model.blocks[0].attn2.to_k.lora_a_stacked = ()
     with torch.no_grad():
         assert WanTransformer3DModel._use_context_kv_cache(model, None) is False
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_diffuse_prepares_text_kv_once_per_cfg_branch(monkeypatch, enabled) -> None:
+    monkeypatch.setenv("VLLM_OMNI_WAN_CONTEXT_KV_CACHE", "1" if enabled else "0")
+    pipeline = _make_pipeline()
+    prepared = []
+
+    def _prepare(embeds):
+        prepared.append(embeds)
+        return ("context", {len(prepared): embeds})
+
+    pipeline.transformer.prepare_context_kv = _prepare
+    latents = torch.zeros((1, 1, 1, 2, 2))
+    prompt, negative = torch.randn(1, 8), torch.randn(1, 8)
+    seen = []
+
+    def _predict(**kwargs):
+        seen.append((kwargs["positive_kwargs"], kwargs["negative_kwargs"]))
+        return torch.zeros_like(latents)
+
+    pipeline.predict_noise_maybe_with_cfg = _predict  # type: ignore[method-assign]
+    pipeline.scheduler_step_maybe_with_cfg = lambda noise_pred, t, cur, cfg: cur  # type: ignore[method-assign]
+    pipeline.diffuse(
+        latents=latents,
+        timesteps=torch.tensor([7, 5, 3]),
+        prompt_embeds=prompt,
+        negative_prompt_embeds=negative,
+        guidance_low=3.0,
+        guidance_high=3.0,
+        boundary_timestep=None,
+        dtype=torch.float32,
+        attention_kwargs={},
+    )
+
+    pos = [p.get("prepared_context") for p, _ in seen]
+    neg = [n.get("prepared_context") for _, n in seen]
+    if enabled:
+        assert len(prepared) == 2 and prepared[0] is prompt and prepared[1] is negative
+        assert pos[0] is pos[1] is pos[2] and neg[0] is neg[1] is neg[2] and pos[0] is not neg[0]
+    else:
+        assert prepared == [] and pos == [None] * 3 and neg == [None] * 3
