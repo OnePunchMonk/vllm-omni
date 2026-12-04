@@ -1471,6 +1471,27 @@ def test_context_kv_cache_projects_once_and_tracks_weight_changes(_tp1) -> None:
     assert _CountingLinear.calls == first_calls
 
 
+@torch.no_grad()
+def test_context_kv_cache_meta_key_and_batched_vote(_tp1) -> None:
+    torch.manual_seed(0)
+    cache = ExactProjectionCache(max_bytes=64 * 1024**2, key_mode="meta")
+    lin = nn.Linear(16, 16)
+    raw = torch.randn(1, 7, 16)
+    cache.prepare(raw)
+    signature = cache.module_signature(lin)
+    assert cache.local_hit("w", signature) is False
+    # TP1: vote_batch is a pass-through, no collective.
+    assert cache.vote_batch([False, True], raw.device) == [False, True]
+    cache.project("w", lin, raw, lambda: lin(raw), signature=signature, vote=False)
+    assert cache.local_hit("w", signature) is True
+    assert cache.vote_batch([cache.local_hit("w", signature)], raw.device) == [True]
+    cache.project("w", lin, raw, lambda: lin(raw), signature=signature, vote=True)
+    assert cache.hits == 1 and cache.misses == 1
+    # A weight change busts the entry even with meta keying.
+    lin.weight.add_(1.0)
+    assert cache.local_hit("w", cache.module_signature(lin)) is False
+
+
 @pytest.mark.parametrize(
     ("image", "offload", "expected"),
     [

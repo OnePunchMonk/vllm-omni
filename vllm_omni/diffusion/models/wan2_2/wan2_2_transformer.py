@@ -1064,7 +1064,13 @@ class WanTransformer3DModel(nn.Module):
         self._cached_rope_emb = None
         # Exact reuse of text context K/V across steps; computed outside the compiled blocks.
         self.context_kv_cache = (
-            ExactProjectionCache(max_bytes=int(os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE_MB", "1024")) * 1024**2)
+            ExactProjectionCache(
+                max_bytes=int(os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE_MB", "1024")) * 1024**2,
+                # "meta" keys on storage identity + version counter instead of a
+                # GPU->CPU content hash; safe here because prepare()'s weakref check
+                # pins the exact prompt-embed tensor for the request.
+                key_mode=os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE_KEY", "meta"),
+            )
             if os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE", "0") == "1"
             else None
         )
@@ -1185,7 +1191,11 @@ class WanTransformer3DModel(nn.Module):
         # Compute conditioning on all PP stages.
         # Each stage needs temb/timestep_proj for scale-shift modulation in its local blocks.
         # prepared_context comes from prepare_context_kv(), built once per request by the pipeline.
-        use_kv_cache = prepared_context is not None and self._use_context_kv_cache(encoder_hidden_states_image)
+        # Full gating (cache present, LoRA, add_k_proj, offload flags) already ran in
+        # prepare_context_kv; per forward only the request-varying conditions remain.
+        use_kv_cache = (
+            prepared_context is not None and encoder_hidden_states_image is None and not torch.is_grad_enabled()
+        )
         temb, timestep_proj, encoder_hidden_states, encoder_hidden_states_image = self.condition_embedder(
             timestep,
             encoder_hidden_states,
@@ -1321,31 +1331,41 @@ class WanTransformer3DModel(nn.Module):
         # The embedder signature is shared by every block's K/V; compute it once
         # instead of re-walking the embedder inside each project() call.
         embedder_signature = cache.module_signature(text_embedder)
-        context = cache.project(
-            "context", text_embedder, raw_text, lambda: text_embedder(raw_text), signature=embedder_signature
-        )
-        block_kv = {}
+        # Pass 1: signatures and local hit decisions for the whole batch, so TP
+        # ranks vote once (one all_reduce) instead of once per projection.
+        names: list[str] = ["context"]
+        signatures: list[tuple[Any, ...] | None] = [embedder_signature]
         for index in range(self.start_layer, self.end_layer):
-            attn = self.blocks[index].attn2
-            shape = (attn.num_heads, attn.head_dim)
-            # K/V also depend on the text embedder; the cache keys on both modules' identity and weights.
-            attn_signature = cache.module_signature(attn)
-            signature = (
+            attn_signature = cache.module_signature(self.blocks[index].attn2)
+            block_signature = (
                 None if embedder_signature is None or attn_signature is None else (embedder_signature, attn_signature)
             )
+            names.extend((f"blocks.{index}.attn2.k", f"blocks.{index}.attn2.v"))
+            signatures.extend((block_signature, block_signature))
+        votes = cache.vote_batch([cache.local_hit(name, sig) for name, sig in zip(names, signatures)], raw_text.device)
+        # Pass 2: fetch or compute, consuming the precomputed votes in order.
+        context = cache.project(
+            names[0], text_embedder, raw_text, lambda: text_embedder(raw_text), signature=signatures[0], vote=votes[0]
+        )
+        block_kv = {}
+        for pos, index in enumerate(range(self.start_layer, self.end_layer)):
+            attn = self.blocks[index].attn2
+            shape = (attn.num_heads, attn.head_dim)
             key = cache.project(
-                f"blocks.{index}.attn2.k",
+                names[1 + 2 * pos],
                 attn,
                 raw_text,
                 lambda attn=attn, shape=shape: attn.norm_k(attn.to_k(context)).unflatten(2, shape),
-                signature=signature,
+                signature=signatures[1 + 2 * pos],
+                vote=votes[1 + 2 * pos],
             )
             value = cache.project(
-                f"blocks.{index}.attn2.v",
+                names[2 + 2 * pos],
                 attn,
                 raw_text,
                 lambda attn=attn, shape=shape: attn.to_v(context).unflatten(2, shape),
-                signature=signature,
+                signature=signatures[2 + 2 * pos],
+                vote=votes[2 + 2 * pos],
             )
             block_kv[index] = (key, value)
         return context, block_kv
