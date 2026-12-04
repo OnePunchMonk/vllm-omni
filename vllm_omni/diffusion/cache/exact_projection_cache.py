@@ -101,12 +101,34 @@ class ExactProjectionCache:
             ),
         )
 
+    def module_signature(self, module: nn.Module) -> tuple[Any, ...] | None:
+        """Weight signature of one module, or None when forward hooks make reuse unsafe.
+
+        Callers that project through several modules (e.g. a shared embedder plus
+        per-block projections) can compute this once per module and compose the
+        tuples, then pass the result as ``signature`` to :meth:`project` instead
+        of re-walking the shared module for every projection.
+        """
+        try:
+            signature = self._signature(module)
+            if self._has_forward_hooks(module):
+                # A linear hook may mutate weights or transform the output;
+                # executing it only on misses would change its semantics.
+                return None
+            return signature
+        except RuntimeError:
+            # Inference tensors without version counters cannot establish that
+            # weights stayed unchanged. Still participate in the TP vote.
+            return None
+
     def project(
         self,
         name: str,
         module: nn.Module,
         embedding: torch.Tensor,
         compute: Callable[[], torch.Tensor],
+        *,
+        signature: tuple[Any, ...] | None = None,
     ) -> torch.Tensor:
         if (
             torch.is_grad_enabled()
@@ -117,17 +139,8 @@ class ExactProjectionCache:
         ):
             return compute()
         key = self._key, name, self._numerical_settings(embedding.device.type)
-        signature: tuple[Any, ...] | None
-        try:
-            signature = self._signature(module)
-            if self._has_forward_hooks(module):
-                # A linear hook may mutate weights or transform the output;
-                # executing it only on misses would change its semantics.
-                signature = None
-        except RuntimeError:
-            # Inference tensors without version counters cannot establish that
-            # weights stayed unchanged. Still participate in the TP vote.
-            signature = None
+        if signature is None:
+            signature = self.module_signature(module)
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group

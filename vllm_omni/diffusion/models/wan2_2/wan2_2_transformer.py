@@ -1068,7 +1068,6 @@ class WanTransformer3DModel(nn.Module):
             if os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE", "0") == "1"
             else None
         )
-        self._kv_weight_groups: dict[int, nn.ModuleList] = {}  # plain dict: not registered submodules
         self._cached_rope_resolution = None
         self._validate_w4a8_fallback_layers(quant_config)
 
@@ -1319,26 +1318,34 @@ class WanTransformer3DModel(nn.Module):
         """Embedded context and per-block text K/V, reused while ``raw_text`` and weights are unchanged."""
         cache = self.context_kv_cache
         text_embedder = self.condition_embedder.text_embedder
-        context = cache.project("context", text_embedder, raw_text, lambda: text_embedder(raw_text))
+        # The embedder signature is shared by every block's K/V; compute it once
+        # instead of re-walking the embedder inside each project() call.
+        embedder_signature = cache.module_signature(text_embedder)
+        context = cache.project(
+            "context", text_embedder, raw_text, lambda: text_embedder(raw_text), signature=embedder_signature
+        )
         block_kv = {}
         for index in range(self.start_layer, self.end_layer):
             attn = self.blocks[index].attn2
             shape = (attn.num_heads, attn.head_dim)
-            # K/V also depend on the text embedder; the cache keys on the group's identity and weights.
-            weights = self._kv_weight_groups.get(index)
-            if weights is None:
-                weights = self._kv_weight_groups[index] = nn.ModuleList([text_embedder, attn])
+            # K/V also depend on the text embedder; the cache keys on both modules' identity and weights.
+            attn_signature = cache.module_signature(attn)
+            signature = (
+                None if embedder_signature is None or attn_signature is None else (embedder_signature, attn_signature)
+            )
             key = cache.project(
                 f"blocks.{index}.attn2.k",
-                weights,
+                attn,
                 raw_text,
                 lambda attn=attn, shape=shape: attn.norm_k(attn.to_k(context)).unflatten(2, shape),
+                signature=signature,
             )
             value = cache.project(
                 f"blocks.{index}.attn2.v",
-                weights,
+                attn,
                 raw_text,
                 lambda attn=attn, shape=shape: attn.to_v(context).unflatten(2, shape),
+                signature=signature,
             )
             block_kv[index] = (key, value)
         return context, block_kv

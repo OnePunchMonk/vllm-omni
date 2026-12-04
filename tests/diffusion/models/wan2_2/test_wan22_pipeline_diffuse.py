@@ -21,6 +21,7 @@ from vllm_omni.diffusion.attention.schedule import (
     AttentionSigmaWindow,
     InvalidAttentionScheduleError,
 )
+from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import (
     AttentionConfig,
@@ -46,7 +47,6 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     resolve_wan_flow_shift,
     resolve_wan_sample_solver,
 )
-from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     WanCrossAttention,
     WanSelfAttention,
@@ -1421,7 +1421,6 @@ def _make_kv_cache_model(num_blocks: int = 3):
         blocks=[SimpleNamespace(attn2=_make_cross_attn()) for _ in range(num_blocks)],
         start_layer=0,
         end_layer=num_blocks,
-        _kv_weight_groups={},
     )
     return model
 
