@@ -21,6 +21,7 @@ from vllm_omni.diffusion.attention.schedule import (
     AttentionSigmaWindow,
     InvalidAttentionScheduleError,
 )
+from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import (
     AttentionConfig,
@@ -46,7 +47,6 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     resolve_wan_flow_shift,
     resolve_wan_sample_solver,
 )
-from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     WanCrossAttention,
     WanSelfAttention,
@@ -1421,7 +1421,6 @@ def _make_kv_cache_model(num_blocks: int = 3):
         blocks=[SimpleNamespace(attn2=_make_cross_attn()) for _ in range(num_blocks)],
         start_layer=0,
         end_layer=num_blocks,
-        _kv_weight_groups={},
     )
     return model
 
@@ -1470,6 +1469,27 @@ def test_context_kv_cache_projects_once_and_tracks_weight_changes(_tp1) -> None:
     _CountingLinear.calls = 0
     run()
     assert _CountingLinear.calls == first_calls
+
+
+@torch.no_grad()
+def test_context_kv_cache_meta_key_and_batched_vote(_tp1) -> None:
+    torch.manual_seed(0)
+    cache = ExactProjectionCache(max_bytes=64 * 1024**2, key_mode="meta")
+    lin = nn.Linear(16, 16)
+    raw = torch.randn(1, 7, 16)
+    cache.prepare(raw)
+    signature = cache.module_signature(lin)
+    assert cache.local_hit("w", signature) is False
+    # TP1: vote_batch is a pass-through, no collective.
+    assert cache.vote_batch([False, True], raw.device) == [False, True]
+    cache.project("w", lin, raw, lambda: lin(raw), signature=signature, vote=False)
+    assert cache.local_hit("w", signature) is True
+    assert cache.vote_batch([cache.local_hit("w", signature)], raw.device) == [True]
+    cache.project("w", lin, raw, lambda: lin(raw), signature=signature, vote=True)
+    assert cache.hits == 1 and cache.misses == 1
+    # A weight change busts the entry even with meta keying.
+    lin.weight.add_(1.0)
+    assert cache.local_hit("w", cache.module_signature(lin)) is False
 
 
 @pytest.mark.parametrize(
