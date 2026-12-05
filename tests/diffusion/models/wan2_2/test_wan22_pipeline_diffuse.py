@@ -21,6 +21,7 @@ from vllm_omni.diffusion.attention.schedule import (
     AttentionSigmaWindow,
     InvalidAttentionScheduleError,
 )
+from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import (
     AttentionConfig,
@@ -46,7 +47,11 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     resolve_wan_flow_shift,
     resolve_wan_sample_solver,
 )
-from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention
+from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+    WanCrossAttention,
+    WanSelfAttention,
+    WanTransformer3DModel,
+)
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -1380,3 +1385,182 @@ def test_denoise_graph_runner_gets_the_expert_by_name(graph_platform):
     torch.testing.assert_close(high, x * 2)
     torch.testing.assert_close(low, x * 3)
     assert [call["component"] for call in pipeline._denoise_graph_runner.calls] == ["transformer", "transformer_2"]
+
+
+class _CountingLinear(nn.Linear):
+    calls = 0
+
+    def forward(self, x):
+        type(self).calls += 1
+        return super().forward(x)
+
+
+class _SdpaAttn(nn.Module):
+    def forward(self, q, k, v, metadata=None):
+        out = torch.nn.functional.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        return out.transpose(1, 2)
+
+
+def _make_cross_attn(heads: int = 2, head_dim: int = 8) -> WanCrossAttention:
+    attn = WanCrossAttention.__new__(WanCrossAttention)
+    nn.Module.__init__(attn)
+    dim = heads * head_dim
+    attn.num_heads, attn.head_dim = heads, head_dim
+    attn.to_q, attn.to_k, attn.to_v = (_CountingLinear(dim, dim) for _ in range(3))
+    attn.norm_q, attn.norm_k = nn.Identity(), nn.LayerNorm(dim)
+    attn.add_k_proj = attn.add_v_proj = attn.norm_added_k = None
+    attn.to_out = attn.dropout = nn.Identity()
+    attn.attn = _SdpaAttn()
+    return attn
+
+
+def _make_kv_cache_model(num_blocks: int = 3):
+    model = SimpleNamespace(
+        context_kv_cache=ExactProjectionCache(max_bytes=64 * 1024**2),
+        condition_embedder=SimpleNamespace(text_embedder=_CountingLinear(16, 16)),
+        blocks=[SimpleNamespace(attn2=_make_cross_attn()) for _ in range(num_blocks)],
+        start_layer=0,
+        end_layer=num_blocks,
+    )
+    return model
+
+
+@pytest.fixture
+def _tp1(monkeypatch):
+    import vllm.distributed
+
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1)
+
+
+def test_cross_attn_precomputed_context_kv_matches_inline_projection() -> None:
+    torch.manual_seed(0)
+    attn = _make_cross_attn()
+    hidden, context = torch.randn(1, 5, 16), torch.randn(1, 7, 16)
+    key = attn.norm_k(attn.to_k(context)).unflatten(2, (2, 8))
+    value = attn.to_v(context).unflatten(2, (2, 8))
+    torch.testing.assert_close(attn(hidden, context, None, context_kv=(key, value)), attn(hidden, context, None))
+
+
+@torch.no_grad()
+def test_context_kv_cache_projects_once_and_tracks_weight_changes(_tp1) -> None:
+    torch.manual_seed(0)
+    model = _make_kv_cache_model()
+    raw_text = torch.randn(1, 7, 16)
+
+    def run():
+        model.context_kv_cache.prepare(raw_text)
+        return WanTransformer3DModel._cached_context_and_kv(model, raw_text)
+
+    _CountingLinear.calls = 0
+    context, block_kv = run()
+    first_calls = _CountingLinear.calls  # text embedder + to_k/to_v per block
+    assert first_calls == 1 + 2 * len(model.blocks)
+    for _ in range(3):  # later denoising steps
+        _CountingLinear.calls = 0
+        again_context, again_kv = run()
+        assert _CountingLinear.calls == 0
+        torch.testing.assert_close(again_context, context)
+        for index, (key, value) in block_kv.items():
+            torch.testing.assert_close(again_kv[index][0], key)
+            torch.testing.assert_close(again_kv[index][1], value)
+
+    # A text-embedder weight change invalidates every block's K/V, not only the context.
+    model.condition_embedder.text_embedder.weight.add_(1.0)
+    _CountingLinear.calls = 0
+    run()
+    assert _CountingLinear.calls == first_calls
+
+
+@torch.no_grad()
+def test_context_kv_cache_meta_key_and_batched_vote(_tp1) -> None:
+    torch.manual_seed(0)
+    cache = ExactProjectionCache(max_bytes=64 * 1024**2, key_mode="meta")
+    lin = nn.Linear(16, 16)
+    raw = torch.randn(1, 7, 16)
+    cache.prepare(raw)
+    signature = cache.module_signature(lin)
+    assert cache.local_hit("w", signature) is False
+    # TP1: vote_batch is a pass-through, no collective.
+    assert cache.vote_batch([False, True], raw.device) == [False, True]
+    cache.project("w", lin, raw, lambda: lin(raw), signature=signature, vote=False)
+    assert cache.local_hit("w", signature) is True
+    assert cache.vote_batch([cache.local_hit("w", signature)], raw.device) == [True]
+    cache.project("w", lin, raw, lambda: lin(raw), signature=signature, vote=True)
+    assert cache.hits == 1 and cache.misses == 1
+    # A weight change busts the entry even with meta keying.
+    lin.weight.add_(1.0)
+    assert cache.local_hit("w", cache.module_signature(lin)) is False
+
+
+@pytest.mark.parametrize(
+    ("image", "offload", "expected"),
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, "enable_layerwise_offload", False),
+        (False, "enable_submodule_offload", False),
+    ],
+)
+def test_context_kv_cache_gating(monkeypatch, image, offload, expected) -> None:
+    import vllm_omni.diffusion.models.wan2_2.wan2_2_transformer as module
+
+    od_config = SimpleNamespace(**({offload: True} if offload else {}))
+    monkeypatch.setattr(module, "get_forward_context", lambda: SimpleNamespace(omni_diffusion_config=od_config))
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
+    model = _make_kv_cache_model()
+    image_embeds = torch.zeros(1, 4, 16) if image else None
+    with torch.no_grad():
+        assert WanTransformer3DModel._use_context_kv_cache(model, image_embeds) is expected
+
+
+def test_context_kv_cache_is_off_with_lora(monkeypatch) -> None:
+    import vllm_omni.diffusion.models.wan2_2.wan2_2_transformer as module
+
+    monkeypatch.setattr(module, "get_forward_context", lambda: SimpleNamespace(omni_diffusion_config=SimpleNamespace()))
+    monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
+    model = _make_kv_cache_model()
+    model.blocks[0].attn2.to_k.lora_a_stacked = ()
+    with torch.no_grad():
+        assert WanTransformer3DModel._use_context_kv_cache(model, None) is False
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_diffuse_prepares_text_kv_once_per_cfg_branch(monkeypatch, enabled) -> None:
+    monkeypatch.setenv("VLLM_OMNI_WAN_CONTEXT_KV_CACHE", "1" if enabled else "0")
+    pipeline = _make_pipeline()
+    prepared = []
+
+    def _prepare(embeds):
+        prepared.append(embeds)
+        return ("context", {len(prepared): embeds})
+
+    pipeline.transformer.prepare_context_kv = _prepare
+    latents = torch.zeros((1, 1, 1, 2, 2))
+    prompt, negative = torch.randn(1, 8), torch.randn(1, 8)
+    seen = []
+
+    def _predict(**kwargs):
+        seen.append((kwargs["positive_kwargs"], kwargs["negative_kwargs"]))
+        return torch.zeros_like(latents)
+
+    pipeline.predict_noise_maybe_with_cfg = _predict  # type: ignore[method-assign]
+    pipeline.scheduler_step_maybe_with_cfg = lambda noise_pred, t, cur, cfg: cur  # type: ignore[method-assign]
+    pipeline.diffuse(
+        latents=latents,
+        timesteps=torch.tensor([7, 5, 3]),
+        prompt_embeds=prompt,
+        negative_prompt_embeds=negative,
+        guidance_low=3.0,
+        guidance_high=3.0,
+        boundary_timestep=None,
+        dtype=torch.float32,
+        attention_kwargs={},
+    )
+
+    pos = [p.get("prepared_context") for p, _ in seen]
+    neg = [n.get("prepared_context") for _, n in seen]
+    if enabled:
+        assert len(prepared) == 2 and prepared[0] is prompt and prepared[1] is negative
+        assert pos[0] is pos[1] is pos[2] and neg[0] is neg[1] is neg[2] and pos[0] is not neg[0]
+    else:
+        assert prepared == [] and pos == [None] * 3 and neg == [None] * 3

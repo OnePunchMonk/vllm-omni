@@ -733,6 +733,20 @@ class Wan22Pipeline(
         # length; None without a schedule, so unscheduled runs publish no total.
         total_steps = begin_scheduled_denoise(len(timesteps))
         sigma_scheduled = is_forward_context_available() and bool(get_forward_context().attention_sigma_schedule)
+        # Text K/V built once per (expert, CFG branch) for this request; the graph runner keys on primitives only.
+        use_prepared_context = (
+            os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE", "0") == "1"
+            and getattr(self, "_denoise_graph_runner", None) is None
+        )
+        prepared_contexts: dict[tuple[int, str, int], Any] = {}
+
+        def _prepared_context(model: nn.Module, branch: str, embeds: torch.Tensor) -> Any:
+            key = (id(model), branch, id(embeds))
+            if key not in prepared_contexts:
+                prepare = getattr(model, "prepare_context_kv", None)
+                prepared_contexts[key] = prepare(embeds) if prepare is not None else None
+            return prepared_contexts[key]
+
         with self.progress_bar(total=len(timesteps)) as pbar, clear_scheduled_denoise_step_on_exit(total_steps):
             for step_idx, t in enumerate(timesteps):
                 self._current_timestep = t
@@ -813,6 +827,15 @@ class Wan22Pipeline(
                     }
                 else:
                     negative_kwargs = None
+
+                if use_prepared_context:
+                    context = _prepared_context(current_model, "positive", prompt_embeds)
+                    if context is not None:
+                        positive_kwargs["prepared_context"] = context
+                    if negative_kwargs is not None:
+                        context = _prepared_context(current_model, "negative", negative_prompt_embeds)
+                        if context is not None:
+                            negative_kwargs["prepared_context"] = context
 
                 noise_pred = self.predict_noise_maybe_with_cfg(
                     do_true_cfg=do_true_cfg,

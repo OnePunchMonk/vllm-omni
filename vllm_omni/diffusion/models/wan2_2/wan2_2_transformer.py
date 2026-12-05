@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import math
+import os
 from collections.abc import Iterable
 from typing import Any
 
@@ -33,6 +34,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_pipeline_parallel_world_size,
     is_pipeline_first_stage,
@@ -42,7 +44,11 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
-from vllm_omni.diffusion.forward_context import build_local_sp_padding_mask, get_forward_context
+from vllm_omni.diffusion.forward_context import (
+    build_local_sp_padding_mask,
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
@@ -295,6 +301,7 @@ class WanTimeTextImageEmbedding(nn.Module):
         encoder_hidden_states: torch.Tensor,
         encoder_hidden_states_image: torch.Tensor | None = None,
         timestep_seq_len: int | None = None,
+        embed_context: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         timestep = self.timesteps_proj(timestep)
         if timestep_seq_len is not None:
@@ -306,7 +313,8 @@ class WanTimeTextImageEmbedding(nn.Module):
         temb = self.time_embedder(timestep).type_as(encoder_hidden_states)
         timestep_proj = self.time_proj(self.act_fn(temb))
 
-        encoder_hidden_states = self.text_embedder(encoder_hidden_states)
+        if embed_context:
+            encoder_hidden_states = self.text_embedder(encoder_hidden_states)
         if encoder_hidden_states_image is not None:
             encoder_hidden_states_image = self.image_embedder(encoder_hidden_states_image)
 
@@ -641,6 +649,7 @@ class WanCrossAttention(nn.Module):
         hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
+        context_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         # Handle I2V case where encoder_hidden_states contains both image and text
         encoder_hidden_states_img = None
@@ -654,15 +663,14 @@ class WanCrossAttention(nn.Module):
         query = self.to_q(hidden_states)
         query = self.norm_q(query)
 
-        # KV projection from encoder
-        key = self.to_k(encoder_hidden_states)
-        value = self.to_v(encoder_hidden_states)
-        key = self.norm_k(key)
+        # KV projection from encoder, unless precomputed (text-only context)
+        if context_kv is None:
+            key = self.norm_k(self.to_k(encoder_hidden_states)).unflatten(2, (self.num_heads, self.head_dim))
+            value = self.to_v(encoder_hidden_states).unflatten(2, (self.num_heads, self.head_dim))
+        else:
+            key, value = context_kv
 
-        # Reshape for multi-head attention
         query = query.unflatten(2, (self.num_heads, self.head_dim))
-        key = key.unflatten(2, (self.num_heads, self.head_dim))
-        value = value.unflatten(2, (self.num_heads, self.head_dim))
 
         # I2V: Additional attention with image embeddings
         hidden_states_img = None
@@ -760,6 +768,7 @@ class WanTransformerBlock(nn.Module):
         hidden_states_mask: torch.Tensor | None = None,
         vsa_dit_seq_shape: tuple[int, int, int] | None = None,
         preserve_vsa_all_blocks: bool = False,
+        context_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if temb.ndim == 4:
             # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
@@ -799,7 +808,7 @@ class WanTransformerBlock(nn.Module):
 
         # 2. Cross-attention
         norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
-        attn_output = self.attn2(norm_hidden_states, encoder_hidden_states, None)
+        attn_output = self.attn2(norm_hidden_states, encoder_hidden_states, None, context_kv=context_kv)
         hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
@@ -1053,6 +1062,18 @@ class WanTransformer3DModel(nn.Module):
 
         # ROPE helper
         self._cached_rope_emb = None
+        # Exact reuse of text context K/V across steps; computed outside the compiled blocks.
+        self.context_kv_cache = (
+            ExactProjectionCache(
+                max_bytes=int(os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE_MB", "1024")) * 1024**2,
+                # "meta" keys on storage identity + version counter instead of a
+                # GPU->CPU content hash; safe here because prepare()'s weakref check
+                # pins the exact prompt-embed tensor for the request.
+                key_mode=os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE_KEY", "meta"),
+            )
+            if os.environ.get("VLLM_OMNI_WAN_CONTEXT_KV_CACHE", "0") == "1"
+            else None
+        )
         self._cached_rope_resolution = None
         self._validate_w4a8_fallback_layers(quant_config)
 
@@ -1131,6 +1152,7 @@ class WanTransformer3DModel(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         return_dict: bool = True,
         attention_kwargs: dict[str, Any] | None = None,
+        prepared_context: tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]] | None = None,
     ) -> torch.Tensor | Transformer2DModelOutput | IntermediateTensors:
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
         p_t, p_h, p_w = self.config.patch_size
@@ -1168,8 +1190,18 @@ class WanTransformer3DModel(nn.Module):
 
         # Compute conditioning on all PP stages.
         # Each stage needs temb/timestep_proj for scale-shift modulation in its local blocks.
+        # prepared_context comes from prepare_context_kv(), built once per request by the pipeline.
+        # Full gating (cache present, LoRA, add_k_proj, offload flags) already ran in
+        # prepare_context_kv; per forward only the request-varying conditions remain.
+        use_kv_cache = (
+            prepared_context is not None and encoder_hidden_states_image is None and not torch.is_grad_enabled()
+        )
         temb, timestep_proj, encoder_hidden_states, encoder_hidden_states_image = self.condition_embedder(
-            timestep, encoder_hidden_states, encoder_hidden_states_image, timestep_seq_len=ts_seq_len
+            timestep,
+            encoder_hidden_states,
+            encoder_hidden_states_image,
+            timestep_seq_len=ts_seq_len,
+            embed_context=not use_kv_cache,
         )
         # Prepare timestep_proj via TimestepProjPrepare module
         # _sp_plan will shard timestep_proj via split_output=True (when ts_seq_len is not None)
@@ -1178,6 +1210,10 @@ class WanTransformer3DModel(nn.Module):
 
         if encoder_hidden_states_image is not None:
             encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
+
+        block_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        if use_kv_cache:
+            encoder_hidden_states, block_kv = prepared_context
 
         hidden_states_mask = None
         ctx = get_forward_context()
@@ -1215,8 +1251,8 @@ class WanTransformer3DModel(nn.Module):
         # Preserve the post-patch (T, H, W) grid so VSA can partition
         # the flattened DiT sequence into spatiotemporal blocks.
         vsa_dit_seq_shape = (post_patch_num_frames, post_patch_height, post_patch_width)
-        for block in self.blocks[self.start_layer : self.end_layer]:
-            hidden_states = block(
+        for index in range(self.start_layer, self.end_layer):
+            hidden_states = self.blocks[index](
                 hidden_states,
                 encoder_hidden_states,
                 timestep_proj,
@@ -1224,6 +1260,7 @@ class WanTransformer3DModel(nn.Module):
                 hidden_states_mask,
                 vsa_dit_seq_shape,
                 self.preserve_vsa_all_blocks,
+                context_kv=block_kv.get(index),
             )
 
         if not is_pipeline_last_stage():
@@ -1252,6 +1289,86 @@ class WanTransformer3DModel(nn.Module):
             return (output,)
 
         return Transformer2DModelOutput(sample=output)
+
+    def prepare_context_kv(
+        self, encoder_hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]] | None:
+        """Embedded text context and per-block K/V for one request; None when the cache is off or gated."""
+        if not self._use_context_kv_cache(None):
+            return None
+        self.context_kv_cache.prepare(encoder_hidden_states)
+        return self._cached_context_and_kv(encoder_hidden_states)
+
+    def _use_context_kv_cache(self, encoder_hidden_states_image: torch.Tensor | None) -> bool:
+        if self.context_kv_cache is None or encoder_hidden_states_image is not None or torch.is_grad_enabled():
+            return False
+        attn = self.blocks[self.start_layer].attn2
+        if attn.add_k_proj is not None:
+            return False
+        # LoRA state lives on the wrapped linears, which the cache signature does not see.
+        probes = (*self.condition_embedder.text_embedder.modules(), attn.to_k, attn.to_v)
+        if any(hasattr(m, "lora_a_stacked") for m in probes):
+            return False
+        # K/V run outside the blocks, so block weights must stay resident; unknown config means off.
+        if not is_forward_context_available():
+            return False
+        od_config = get_forward_context().omni_diffusion_config
+        return not any(
+            getattr(od_config, flag, False)
+            for flag in (
+                "enable_layerwise_offload",
+                "enable_distributed_layerwise_offload",
+                "enable_submodule_offload",
+            )
+        )
+
+    def _cached_context_and_kv(
+        self, raw_text: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]]:
+        """Embedded context and per-block text K/V, reused while ``raw_text`` and weights are unchanged."""
+        cache = self.context_kv_cache
+        text_embedder = self.condition_embedder.text_embedder
+        # The embedder signature is shared by every block's K/V; compute it once
+        # instead of re-walking the embedder inside each project() call.
+        embedder_signature = cache.module_signature(text_embedder)
+        # Pass 1: signatures and local hit decisions for the whole batch, so TP
+        # ranks vote once (one all_reduce) instead of once per projection.
+        names: list[str] = ["context"]
+        signatures: list[tuple[Any, ...] | None] = [embedder_signature]
+        for index in range(self.start_layer, self.end_layer):
+            attn_signature = cache.module_signature(self.blocks[index].attn2)
+            block_signature = (
+                None if embedder_signature is None or attn_signature is None else (embedder_signature, attn_signature)
+            )
+            names.extend((f"blocks.{index}.attn2.k", f"blocks.{index}.attn2.v"))
+            signatures.extend((block_signature, block_signature))
+        votes = cache.vote_batch([cache.local_hit(name, sig) for name, sig in zip(names, signatures)], raw_text.device)
+        # Pass 2: fetch or compute, consuming the precomputed votes in order.
+        context = cache.project(
+            names[0], text_embedder, raw_text, lambda: text_embedder(raw_text), signature=signatures[0], vote=votes[0]
+        )
+        block_kv = {}
+        for pos, index in enumerate(range(self.start_layer, self.end_layer)):
+            attn = self.blocks[index].attn2
+            shape = (attn.num_heads, attn.head_dim)
+            key = cache.project(
+                names[1 + 2 * pos],
+                attn,
+                raw_text,
+                lambda attn=attn, shape=shape: attn.norm_k(attn.to_k(context)).unflatten(2, shape),
+                signature=signatures[1 + 2 * pos],
+                vote=votes[1 + 2 * pos],
+            )
+            value = cache.project(
+                names[2 + 2 * pos],
+                attn,
+                raw_text,
+                lambda attn=attn, shape=shape: attn.to_v(context).unflatten(2, shape),
+                signature=signatures[2 + 2 * pos],
+                vote=votes[2 + 2 * pos],
+            )
+            block_kv[index] = (key, value)
+        return context, block_kv
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """
