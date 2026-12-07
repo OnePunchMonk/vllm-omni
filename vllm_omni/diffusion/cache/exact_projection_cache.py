@@ -37,14 +37,18 @@ class ExactProjectionCache:
     overriding :meth:`_lookup_precomputed`; artifact loading stays model-owned.
     """
 
-    def __init__(self, *, max_bytes: int = 256 * 1024**2) -> None:
+    def __init__(self, *, max_bytes: int = 256 * 1024**2, key_mode: str = "content") -> None:
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("Projection cache budget must be a nonnegative byte count")
+        if key_mode not in ("content", "meta"):
+            raise ValueError("key_mode must be 'content' or 'meta'")
         self.max_bytes = max_bytes
-        self._entries: dict[tuple[str, str, tuple[Any, ...]], tuple[Any, torch.Tensor, int]] = {}
+        self.key_mode = key_mode
+        self._entries: dict[tuple[Any, str, tuple[Any, ...]], tuple[Any, torch.Tensor, int]] = {}
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
-        self._key: str | None = None
+        self._key: Any = None
+        self._settings: tuple[Any, ...] | None = None
         self.hits = self.misses = 0
 
     def clear(self) -> None:
@@ -52,14 +56,45 @@ class ExactProjectionCache:
         self._bytes = 0
         self._input = None
         self._key = None
+        self._settings = None
+
+    def _input_key(self, embedding: torch.Tensor) -> Any:
+        # "meta" avoids the GPU->CPU sync and byte hashing of "content". It is safe
+        # while prepare()'s weakref identity check holds: a different tensor object
+        # never matches, and in-place mutation bumps _version. Inference-mode tensors
+        # have no version counter, so fall back to the content digest there.
+        if self.key_mode == "meta":
+            try:
+                return (
+                    "meta",
+                    str(embedding.dtype),
+                    tuple(embedding.shape),
+                    str(embedding.device),
+                    embedding.data_ptr(),
+                    embedding._version,
+                )
+            except RuntimeError:
+                pass
+        return tensor_digest(embedding)
 
     def prepare(self, embedding: torch.Tensor) -> None:
         self._input = None
         self._key = None
+        self._settings = None
+        if self.key_mode == "meta":
+            # Meta keys are identity-based: a freed embedding's address can be reused
+            # by a later request's tensor (version 0), which would match a stale entry.
+            # Drop entries from earlier prepares so no K/V outlives its embedding.
+            self._entries.clear()
+            self._bytes = 0
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
-        self._key = tensor_digest(embedding)
+        self._key = self._input_key(embedding)
         self._input = weakref.ref(embedding)
+        # Numerical settings cannot change mid-prepare; compute once and reuse in
+        # every project() key. project() only runs for the identical embedding
+        # object, so the device type is necessarily the same.
+        self._settings = self._numerical_settings(embedding.device.type)
 
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
@@ -101,12 +136,58 @@ class ExactProjectionCache:
             ),
         )
 
+    def module_signature(self, module: nn.Module) -> tuple[Any, ...] | None:
+        """Weight signature of one module, or None when forward hooks make reuse unsafe.
+
+        Callers that project through several modules (e.g. a shared embedder plus
+        per-block projections) can compute this once per module and compose the
+        tuples, then pass the result as ``signature`` to :meth:`project` instead
+        of re-walking the shared module for every projection.
+        """
+        try:
+            signature = self._signature(module)
+            if self._has_forward_hooks(module):
+                # A linear hook may mutate weights or transform the output;
+                # executing it only on misses would change its semantics.
+                return None
+            return signature
+        except RuntimeError:
+            # Inference tensors without version counters cannot establish that
+            # weights stayed unchanged. Still participate in the TP vote.
+            return None
+
+    def local_hit(self, name: str, signature: tuple[Any, ...] | None) -> bool:
+        """Local (pre-vote) hit decision for one entry; pairs with :meth:`vote_batch`."""
+        if self._key is None or self._settings is None or signature is None:
+            return False
+        cached = self._entries.get((self._key, name, self._settings))
+        return cached is not None and cached[0] == signature
+
+    def vote_batch(self, hits: list[bool], device: torch.device) -> list[bool]:
+        """One collective vote for a whole batch of local hit decisions (TP>1).
+
+        A projection may only be skipped on all ranks, so a hit requires every
+        rank to agree; this replaces one all_reduce per :meth:`project` call with
+        one per batch.
+        """
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size == 1:
+            return list(hits)
+        vote = torch.tensor([int(h) for h in hits], device=device, dtype=torch.int32)
+        reduced = get_tp_group().all_reduce(vote)
+        return [int(v) == world_size for v in reduced.tolist()]
+
     def project(
         self,
         name: str,
         module: nn.Module,
         embedding: torch.Tensor,
         compute: Callable[[], torch.Tensor],
+        *,
+        signature: tuple[Any, ...] | None = None,
+        vote: bool | None = None,
     ) -> torch.Tensor:
         if (
             torch.is_grad_enabled()
@@ -116,26 +197,19 @@ class ExactProjectionCache:
             or self._input() is not embedding
         ):
             return compute()
-        key = self._key, name, self._numerical_settings(embedding.device.type)
-        signature: tuple[Any, ...] | None
-        try:
-            signature = self._signature(module)
-            if self._has_forward_hooks(module):
-                # A linear hook may mutate weights or transform the output;
-                # executing it only on misses would change its semantics.
-                signature = None
-        except RuntimeError:
-            # Inference tensors without version counters cannot establish that
-            # weights stayed unchanged. Still participate in the TP vote.
-            signature = None
+        key = self._key, name, self._settings
+        if signature is None:
+            signature = self.module_signature(module)
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 
         world_size = get_tensor_model_parallel_world_size()
-        if world_size > 1:
-            vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
-            hit = int(get_tp_group().all_reduce(vote).item()) == world_size
+        if vote is None and world_size > 1:
+            vote_tensor = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
+            hit = int(get_tp_group().all_reduce(vote_tensor).item()) == world_size
+        elif vote is not None:
+            hit = vote
         if hit:
             assert cached is not None
             self.hits += 1
