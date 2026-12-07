@@ -81,6 +81,12 @@ class ExactProjectionCache:
         self._input = None
         self._key = None
         self._settings = None
+        if self.key_mode == "meta":
+            # Meta keys are identity-based: a freed embedding's address can be reused
+            # by a later request's tensor (version 0), which would match a stale entry.
+            # Drop entries from earlier prepares so no K/V outlives its embedding.
+            self._entries.clear()
+            self._bytes = 0
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = self._input_key(embedding)
