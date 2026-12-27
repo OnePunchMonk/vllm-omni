@@ -15,7 +15,7 @@ from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
-from vllm_omni.lora.utils import lora_adapter_int_id
+from vllm_omni.lora.utils import stable_lora_int_id
 from vllm_omni.model_extras import (
     get_extra_body_params,
     get_model_class_name,
@@ -653,7 +653,7 @@ def main():
             raise ValueError("Only one LoRA path is expected for PEFT backend.")
 
         lora_path = args.lora_path[0]
-        lora_request_id = lora_adapter_int_id(lora_path)
+        lora_request_id = stable_lora_int_id(lora_path)
         lora_request = LoRARequest(
             lora_name=Path(lora_path).stem,
             lora_int_id=lora_request_id,

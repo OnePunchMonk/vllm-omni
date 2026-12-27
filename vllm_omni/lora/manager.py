@@ -37,7 +37,7 @@ from vllm_omni.lora.binding import (
 from vllm_omni.lora.capability import MergedLoRASpec, resolve_merged_lora_spec
 from vllm_omni.lora.merged_weights import MergedLinearWeights
 from vllm_omni.lora.request import TensorLoRARequest
-from vllm_omni.lora.utils import canonical_lora_path, lora_adapter_int_id, round_lora_scale, stable_lora_int_id
+from vllm_omni.lora.utils import canonical_lora_path, round_lora_scale, stable_lora_int_id
 
 logger = init_logger(__name__)
 
@@ -251,7 +251,7 @@ class LoRAManager:
                 for role, bank_path in bank_paths.items():
                     request = LoRARequest(
                         lora_name=f"static:{role}",
-                        lora_int_id=lora_adapter_int_id(bank_path),
+                        lora_int_id=stable_lora_int_id(bank_path),
                         lora_path=bank_path,
                     )
                     self.add_adapter(request)
@@ -262,7 +262,7 @@ class LoRAManager:
                 logger.info("Loading LoRA during initialization from %s with scale %.2f", lora_path, lora_scale)
                 init_request = LoRARequest(
                     lora_name="static",
-                    lora_int_id=lora_adapter_int_id(lora_path),
+                    lora_int_id=stable_lora_int_id(lora_path),
                     lora_path=lora_path,
                 )
                 self._fixed_adapter_request = init_request if self._fixed_adapter else None

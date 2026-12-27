@@ -11,19 +11,6 @@ if TYPE_CHECKING:
     from vllm_omni.lora.request import LoRARequest
 
 
-def stable_lora_int_id(lora_path: str) -> int:
-    """Return a deterministic positive integer ID for a LoRA adapter.
-
-    vLLM uses `lora_int_id` as the adapter's cache key. Python's built-in
-    `hash()` is intentionally randomized per process (PYTHONHASHSEED), which
-    makes it unsuitable for persistent IDs. This helper derives a stable
-    63-bit positive integer from the adapter path.
-    """
-    digest = hashlib.sha256(lora_path.encode("utf-8")).digest()
-    value = int.from_bytes(digest[:8], byteorder="big", signed=False) & ((1 << 63) - 1)
-    return value or 1
-
-
 def canonical_lora_path(lora_path: str) -> str:
     """One spelling per local adapter; non-local strings (e.g. HF repo ids) pass through."""
     expanded = os.path.expanduser(lora_path)
@@ -39,8 +26,15 @@ def _adapter_files(path: str) -> list[str]:
     return sorted(entry.path for entry in entries if entry.is_file())
 
 
-def lora_adapter_int_id(lora_path: str) -> int:
-    """ID for an adapter path: stable across spellings, new when a local file is rewritten."""
+def stable_lora_int_id(lora_path: str) -> int:
+    """Return a deterministic positive integer ID for a LoRA adapter.
+
+    vLLM uses `lora_int_id` as the adapter's cache key. Python's built-in
+    `hash()` is intentionally randomized per process (PYTHONHASHSEED), which
+    makes it unsuitable for persistent IDs. This helper derives a stable
+    63-bit positive integer from the adapter path: the same for every spelling
+    of a local path, and new when its files are rewritten.
+    """
     path = canonical_lora_path(lora_path)
     identity = [path]
     try:
@@ -50,7 +44,9 @@ def lora_adapter_int_id(lora_path: str) -> int:
             identity.append(f"{name}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}")
     except OSError as e:
         raise ValueError(f"Cannot read LoRA adapter {lora_path!r}: {e}") from e
-    return stable_lora_int_id("\0".join(identity))
+    digest = hashlib.sha256("\0".join(identity).encode("utf-8")).digest()
+    value = int.from_bytes(digest[:8], byteorder="big", signed=False) & ((1 << 63) - 1)
+    return value or 1
 
 
 LORA_SCALE_ROUND_DECIMALS = 4
@@ -117,7 +113,6 @@ __all__ = [
     "build_lora_batch_key",
     "canonical_lora_path",
     "filter_active_lora_adapters",
-    "lora_adapter_int_id",
     "round_lora_scale",
     "stable_lora_int_id",
 ]
