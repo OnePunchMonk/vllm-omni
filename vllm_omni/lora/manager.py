@@ -621,12 +621,16 @@ class LoRAManager:
 
         key = tuple(sorted((req.lora_int_id, LoRAManager._get_rounded_scale(scale)) for req, scale in pairs))
         composed_id = self._composed_adapters.get(key)
+        sources = repr(sorted((req.lora_int_id, canonical_lora_path(req.lora_path)) for req, _ in pairs))
         if composed_id is not None and composed_id in self._registered_adapters:
+            if self._adapter_paths.get(composed_id) != sources:
+                raise ValueError(f"LoRA ids in this stack are already used by {self._adapter_paths.get(composed_id)}")
             self._composed_adapters.move_to_end(key)
             self._touch_adapter_info(composed_id)
         else:
             self._composed_adapters.pop(key, None)
             composed_id = self._register_composed_adapter(key, pairs)
+            self._adapter_paths[composed_id] = sources
 
         self._activate_adapter(composed_id, 1.0)
 

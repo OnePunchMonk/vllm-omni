@@ -19,7 +19,7 @@ from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.entrypoints.openai.stage_params import clone_sampling_params
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
-from vllm_omni.lora.utils import stable_lora_int_id
+from vllm_omni.lora.utils import lora_adapter_int_id
 from vllm_omni.model_extras import (
     build_text_to_image_prompt as build_model_text_to_image_prompt,
 )
@@ -696,7 +696,7 @@ def main():
             raise ValueError("Only one LoRA path is expected for PEFT backend.")
 
         lora_path = args.lora_path[0]
-        lora_request_id = stable_lora_int_id(lora_path)
+        lora_request_id = lora_adapter_int_id(lora_path)
         lora_request = LoRARequest(
             lora_name=Path(lora_path).stem,
             lora_int_id=lora_request_id,

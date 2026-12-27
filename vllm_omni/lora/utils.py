@@ -30,17 +30,26 @@ def canonical_lora_path(lora_path: str) -> str:
     return os.path.realpath(expanded) if os.path.exists(expanded) else lora_path
 
 
+def _adapter_files(path: str) -> list[str]:
+    """Adapter files, including one subdirectory level (e.g. cold/ and warm/ banks)."""
+    if not os.path.isdir(path):
+        return [path] if os.path.isfile(path) else []
+    entries = list(os.scandir(path))
+    entries += [child for entry in entries if entry.is_dir() for child in os.scandir(entry.path)]
+    return sorted(entry.path for entry in entries if entry.is_file())
+
+
 def lora_adapter_int_id(lora_path: str) -> int:
     """ID for an adapter path: stable across spellings, new when a local file is rewritten."""
     path = canonical_lora_path(lora_path)
     identity = [path]
-    if os.path.isdir(path):
-        files = sorted(entry.path for entry in os.scandir(path) if entry.is_file())
-    else:
-        files = [path] if os.path.isfile(path) else []
-    for file in files:
-        stat = os.stat(file)
-        identity.append(f"{os.path.basename(file)}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}")
+    try:
+        for file in _adapter_files(path):
+            stat = os.stat(file)
+            name = os.path.relpath(file, path)
+            identity.append(f"{name}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}")
+    except OSError as e:
+        raise ValueError(f"Cannot read LoRA adapter {lora_path!r}: {e}") from e
     return stable_lora_int_id("\0".join(identity))
 
 
