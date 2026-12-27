@@ -288,7 +288,10 @@ single object (a single object remains valid):
 ]
 ```
 
-`int_id` is optional; when omitted it is derived from `local_path`.
+`int_id` is optional; when omitted it is derived from `local_path`. Different
+spellings of one local path share an ID, and rewriting the adapter files gives a
+new ID. This needs the files to be visible to the process that parses the
+request. Reusing a cached ID for a different path is rejected.
 
 #### Distill backend: fuse distilled LoRA at init
 

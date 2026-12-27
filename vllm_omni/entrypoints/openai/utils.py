@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import Any
 
 from vllm_omni.lora.request import LoRARequest
-from vllm_omni.lora.utils import stable_lora_int_id
+from vllm_omni.lora.utils import lora_adapter_int_id
 
 
 def get_stage_type(stage_cfg: Any) -> str:
@@ -113,7 +113,7 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
     if lora_int_id is None:
         lora_int_id = lora_body.get("lora_int_id")
     if lora_int_id is None and lora_path:
-        lora_int_id = stable_lora_int_id(str(lora_path))
+        lora_int_id = lora_adapter_int_id(str(lora_path))
 
     if not lora_name or not lora_path:
         raise ValueError("Invalid lora object: both name and path are required.")

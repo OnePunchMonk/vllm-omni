@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -21,6 +22,26 @@ def stable_lora_int_id(lora_path: str) -> int:
     digest = hashlib.sha256(lora_path.encode("utf-8")).digest()
     value = int.from_bytes(digest[:8], byteorder="big", signed=False) & ((1 << 63) - 1)
     return value or 1
+
+
+def canonical_lora_path(lora_path: str) -> str:
+    """One spelling per local adapter; non-local strings (e.g. HF repo ids) pass through."""
+    expanded = os.path.expanduser(lora_path)
+    return os.path.realpath(expanded) if os.path.exists(expanded) else lora_path
+
+
+def lora_adapter_int_id(lora_path: str) -> int:
+    """ID for an adapter path: stable across spellings, new when a local file is rewritten."""
+    path = canonical_lora_path(lora_path)
+    identity = [path]
+    if os.path.isdir(path):
+        files = sorted(entry.path for entry in os.scandir(path) if entry.is_file())
+    else:
+        files = [path] if os.path.isfile(path) else []
+    for file in files:
+        stat = os.stat(file)
+        identity.append(f"{os.path.basename(file)}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}")
+    return stable_lora_int_id("\0".join(identity))
 
 
 LORA_SCALE_ROUND_DECIMALS = 4
@@ -85,7 +106,9 @@ def filter_active_lora_adapters(
 __all__ = [
     "LORA_SCALE_ROUND_DECIMALS",
     "build_lora_batch_key",
+    "canonical_lora_path",
     "filter_active_lora_adapters",
+    "lora_adapter_int_id",
     "round_lora_scale",
     "stable_lora_int_id",
 ]

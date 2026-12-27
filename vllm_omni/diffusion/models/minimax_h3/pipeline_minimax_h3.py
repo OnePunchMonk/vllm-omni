@@ -1027,10 +1027,10 @@ class MiniMaxH3Pipeline(
         from vllm.lora.utils import get_adapter_absolute_path
 
         from vllm_omni.lora.request import LoRARequest
-        from vllm_omni.lora.utils import stable_lora_int_id
+        from vllm_omni.lora.utils import lora_adapter_int_id
 
         path = get_adapter_absolute_path(self.od_config.lora_path)
-        request = LoRARequest("startup", stable_lora_int_id(path), path)
+        request = LoRARequest("startup", lora_adapter_int_id(path), path)
         loaded = self._load_diffusion_lora_adapter(lora_request=request, lora_path=path, dtype=torch.float32)
         if loaded is None:
             model = load_startup_peft_adapter(path, request)
