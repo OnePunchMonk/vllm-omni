@@ -1433,12 +1433,14 @@ class LoRAManager:
         # Track successful bindings for generic and model-specific validation.
         lora_names_by_id = {id(weights): name for name, weights in lora_model.loras.items()}
         bound_lora_names: set[str] = set()
+        bound_components: dict[str, set[str]] = {}
         binding_scale = 1.0 if self.lora_application == "merged" else scale
 
         def _record_bound(weights: LoRALayerWeights | PackedLoRALayerWeights) -> None:
             name = lora_names_by_id.get(id(weights))
             if name is not None:
                 bound_lora_names.add(name)
+                bound_components.setdefault(name, set()).add(full_module_name.split(".", 1)[0])
 
         # activate weights in each LoRA layer
         for full_module_name, lora_layer in self._lora_modules.items():
@@ -1669,6 +1671,16 @@ class LoRAManager:
                 f"bound={len(bound_lora_names)}/{expected_count}, "
                 f"unbound modules={unbound_lora_names}; "
                 f"expected target modules in {sorted(self._expected_lora_modules)}"
+            )
+
+        shared = {name: sorted(parts) for name, parts in bound_components.items() if len(parts) > 1}
+        if shared:
+            logger.warning(
+                "LoRA adapter %d applies the same weights to %s (%d modules). To target one, prefix its "
+                "checkpoint keys with the component name, e.g. 'transformer_2.'.",
+                lora_model.id,
+                sorted({part for parts in shared.values() for part in parts}),
+                len(shared),
             )
 
         if callable(binding_validator):
